@@ -1,0 +1,13 @@
+{
+  "name": "appbelix-cross",
+  "version": "1.0.0",
+  "main": "rn/index.js",
+  "files": [
+    "rn",
+    "react-native.config.js"
+  ],
+  "peerDependencies": {
+    "react": "*",
+    "react-native": "*"
+  }
+}

@@ -1,0 +1,15 @@
+name: appbelix_cross
+description: Appbelix Cross Banner (nur Android).
+version: 1.0.0
+environment:
+  sdk: ">=3.0.0 <4.0.0"
+  flutter: ">=3.10.0"
+dependencies:
+  flutter:
+    sdk: flutter
+flutter:
+  plugin:
+    platforms:
+      android:
+        package: appbelix.cross.flutter
+        pluginClass: CrossBannerPlugin

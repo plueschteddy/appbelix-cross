@@ -1,0 +1,18 @@
+// Holt das Android-SDK von JitPack.
+rootProject.allprojects { repositories { maven { url "https://jitpack.io" } } }
+apply plugin: "com.android.library"
+apply plugin: "kotlin-android"
+
+android {
+    namespace "appbelix.cross.reactnative"
+    compileSdk 36
+    defaultConfig { minSdk 26 }
+    compileOptions { sourceCompatibility JavaVersion.VERSION_17; targetCompatibility JavaVersion.VERSION_17 }
+    kotlinOptions { jvmTarget = "17" }
+    sourceSets { main.java.srcDirs += "src/main/kotlin" }
+}
+
+dependencies {
+    implementation "com.github.plueschteddy:appbelix-cross:1.0.0"
+    implementation "com.facebook.react:react-android"
+}
