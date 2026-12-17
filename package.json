@@ -1,6 +1,6 @@
 {
   "name": "appbelix-cross",
-  "version": "1.0.3",
+  "version": "1.0.4",
   "main": "rn/index.js",
   "files": [
     "rn",

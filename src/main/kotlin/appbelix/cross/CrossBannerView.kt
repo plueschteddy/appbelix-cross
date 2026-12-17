@@ -20,12 +20,14 @@ import android.graphics.BitmapFactory
 import android.graphics.Color
 import android.graphics.Rect
 import android.graphics.Typeface
+import android.graphics.drawable.BitmapDrawable
 import android.graphics.drawable.GradientDrawable
 import android.net.Uri
 import android.os.Handler
 import android.os.Looper
 import android.text.TextUtils
 import android.util.AttributeSet
+import android.util.Base64
 import android.util.TypedValue
 import android.view.Gravity
 import android.view.View
@@ -50,7 +52,7 @@ class CrossBannerView @JvmOverloads constructor(
     var slot: String = "main"
 
     private class Ad(val id: String, val name: String, val text: String, val icon: String, val token: String)
-    private class Pending(val ad: String, val token: String, val type: String, var n: Int)
+    private class Pending(val ad: String, var token: String, val type: String, var n: Int)
 
     private val ui = Handler(Looper.getMainLooper())
     private val host: String = context.packageName
@@ -64,6 +66,7 @@ class CrossBannerView @JvmOverloads constructor(
     private var visibleSince = 0L
     private var attached = false
     private var ticks = 0
+    private var retryAt = 0 // Seit 1.0.5: nach einem Ladefehler früher neu versuchen (Tick, 0 = nichts geplant)
 
     init {
         visibility = View.GONE
@@ -94,7 +97,7 @@ class CrossBannerView @JvmOverloads constructor(
                 visibleSince = 0L
             }
             if (ticks % FLUSH_TICKS == 0) flush()
-            if (ticks % REFRESH_TICKS == 0) load()
+            if (ticks % REFRESH_TICKS == 0 || (retryAt in 1..ticks)) { retryAt = 0; load() }
             ui.postDelayed(this, TICK_MS)
         }
     }
@@ -103,6 +106,7 @@ class CrossBannerView @JvmOverloads constructor(
         super.onAttachedToWindow()
         attached = true
         ticks = 0
+        retryAt = 0
         load()
         ui.postDelayed(tick, TICK_MS)
     }
@@ -112,6 +116,12 @@ class CrossBannerView @JvmOverloads constructor(
         ui.removeCallbacks(tick)
         flush()
         super.onDetachedFromWindow()
+    }
+
+    // Beim Wechsel in den Hintergrund sofort melden: Android kann die App danach anhalten.
+    override fun onWindowVisibilityChanged(visibility: Int) {
+        super.onWindowVisibilityChanged(visibility)
+        if (visibility != View.VISIBLE) flush()
     }
 
     private fun isVisibleEnough(): Boolean {
@@ -125,21 +135,30 @@ class CrossBannerView @JvmOverloads constructor(
     private fun load() {
         val url = BASE + "/cross/v1/ads?host=" + enc(host) + "&lang=" + enc(lang) + "&slot=" + enc(slot) + "&sdk=" + SDK
         io.execute {
-            val list = try {
+            // null = Laden fehlgeschlagen (Netz, Serverfehler): die bisherige Werbung bleibt stehen, nach 30 s neuer Versuch.
+            // Leere Liste = der Server hat gerade keine Werbung: Banner bleibt unsichtbar.
+            val list: List<Ad>? = try {
                 val j = JSONObject(httpGet(url))
-                val arr: JSONArray = if (j.optBoolean("ok")) j.optJSONArray("ads") ?: JSONArray() else JSONArray()
-                (0 until arr.length()).mapNotNull { i ->
-                    val o = arr.optJSONObject(i) ?: return@mapNotNull null
-                    val id = o.optString("id")
-                    val token = o.optString("token")
-                    if (!PKG.matches(id) || token.isEmpty()) null
-                    else Ad(id, o.optString("name"), o.optString("text"), o.optString("icon"), token)
+                if (!j.optBoolean("ok")) null
+                else {
+                    val arr: JSONArray = j.optJSONArray("ads") ?: JSONArray()
+                    (0 until arr.length()).mapNotNull { i ->
+                        val o = arr.optJSONObject(i) ?: return@mapNotNull null
+                        val id = o.optString("id")
+                        val token = o.optString("token")
+                        if (!PKG.matches(id) || token.isEmpty()) null
+                        else Ad(id, o.optString("name"), o.optString("text"), o.optString("icon"), token)
+                    }
                 }
             } catch (e: Exception) {
-                emptyList()
+                null
             }
             ui.post {
                 if (!attached) return@post
+                if (list == null) {
+                    retryAt = ticks + RETRY_TICKS
+                    return@post
+                }
                 ads = list
                 idx = 0
                 show()
@@ -163,6 +182,7 @@ class CrossBannerView @JvmOverloads constructor(
     private fun addEvent(ad: Ad, type: String) {
         val k = ad.id + "|" + type
         val p = pending[k] ?: Pending(ad.id, ad.token, type, 0).also { pending[k] = it }
+        p.token = ad.token // immer das neueste Token, sonst läuft es vor der Meldung ab
         p.n += 1
     }
 
@@ -189,21 +209,23 @@ class CrossBannerView @JvmOverloads constructor(
         val pillBg = if (dark) Color.parseColor("#343944") else Color.parseColor("#E3E6EC")
         val btnBg = if (dark) Color.parseColor("#4C74FF") else Color.parseColor("#2F5BEA")
 
+        // Seit 1.0.5: Standardgröße 320 x 50 dp (Höhe fest 50 dp, Breite nach Platz). Das Icon füllt die ganze Höhe randlos,
+        // die Ecken des Banners schneiden es zu (clipToOutline). Drei Zeilen: Name, Beschreibung (2 Zeilen). „Anzeige“ steht
+        // rechts in der mittleren Zeile, links neben dem Knopf.
         val card = LinearLayout(context).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
-            setPadding(dp(10), dp(8), dp(10), dp(8))
-            clipToPadding = false
-            background = round(bg, 12, bd)
+            background = round(bg, 12)
+            foreground = round(Color.TRANSPARENT, 12, bd) // Rand über dem Icon
+            clipToOutline = true
             isClickable = true
             setOnClickListener { open(ad) }
         }
 
         val iconView = ImageView(context).apply {
             scaleType = ImageView.ScaleType.CENTER_CROP
-            background = round(pillBg, 11)
-            clipToOutline = true
-            layoutParams = LinearLayout.LayoutParams(dp(60), dp(60)).apply { topMargin = -dp(8); bottomMargin = -dp(8); marginStart = -dp(8) } // ragt in den Rand, Banner wird nicht höher
+            setBackgroundColor(pillBg)
+            layoutParams = LinearLayout.LayoutParams(dp(50), LinearLayout.LayoutParams.MATCH_PARENT)
         }
         card.addView(iconView)
         if (ad.icon.startsWith(ICON_HOST)) {
@@ -215,35 +237,74 @@ class CrossBannerView @JvmOverloads constructor(
 
         val col = LinearLayout(context).apply {
             orientation = LinearLayout.VERTICAL
-            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply { marginStart = dp(10); marginEnd = dp(10) }
+            gravity = Gravity.CENTER_VERTICAL
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply { marginStart = dp(8); marginEnd = dp(8) }
         }
-        val top = LinearLayout(context).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL }
-        top.addView(TextView(context).apply {
+        col.addView(TextView(context).apply {
             text = ad.name
             setTextColor(tx)
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
             setTypeface(typeface, Typeface.BOLD)
+            includeFontPadding = false
             maxLines = 1
             ellipsize = TextUtils.TruncateAt.END
-            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+            setPadding(0, 0, 0, dp(1))
         })
-        top.addView(TextView(context).apply {
+        // Mittlere Zeile: erste Zeile der Beschreibung, rechts die Blase „Anzeige“.
+        val line1 = TextView(context).apply {
+            setTextColor(sub)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
+            includeFontPadding = false
+            maxLines = 1
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+        }
+        val pill = TextView(context).apply {
             text = labels.first
             setTextColor(sub)
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 10f)
-            setPadding(dp(5), dp(1), dp(5), dp(1))
-            background = round(pillBg, 8)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 9f)
+            includeFontPadding = false
+            maxLines = 1
+            setPadding(dp(4), dp(1), dp(4), dp(1))
+            background = round(pillBg, 7)
             layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply { marginStart = dp(6) }
-        })
-        col.addView(top)
-        col.addView(TextView(context).apply {
-            text = ad.text
+        }
+        val mid = LinearLayout(context).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            addView(line1)
+            addView(pill)
+        }
+        col.addView(mid)
+        // Dritte Zeile: Rest der Beschreibung, bei Bedarf mit „…“.
+        val line2 = TextView(context).apply {
             setTextColor(sub)
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
-            maxLines = 2
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
+            includeFontPadding = false
+            maxLines = 1
             ellipsize = TextUtils.TruncateAt.END
-            setPadding(0, dp(2), 0, 0)
-        })
+            setPadding(0, dp(1), 0, 0)
+        }
+        col.addView(line2)
+        // Die erste Zeile ist wegen der Blase kürzer: erst wenn die Breite feststeht, wird an einer Wortgrenze geteilt.
+        var splitWidth = -1
+        col.addOnLayoutChangeListener { _, l, _, r, _, _, _, _, _ ->
+            val w = r - l
+            if (w <= 0 || w == splitWidth) return@addOnLayoutChangeListener
+            splitWidth = w
+            pill.measure(View.MeasureSpec.UNSPECIFIED, View.MeasureSpec.UNSPECIFIED)
+            val avail = (w - pill.measuredWidth - dp(6)).coerceAtLeast(0)
+            val t = ad.text.trim()
+            val n = line1.paint.breakText(t, true, avail.toFloat(), null)
+            if (n >= t.length) {
+                line1.text = t
+                line2.visibility = View.GONE
+            } else {
+                val cut = t.lastIndexOf(' ', n).let { if (it <= 0) n else it }
+                line1.text = t.substring(0, cut).trimEnd()
+                line2.text = t.substring(cut).trimStart()
+                line2.visibility = View.VISIBLE
+            }
+        }
         card.addView(col)
 
         // Der Knopf ist bewusst klein: Titel und Beschreibung bekommen den meisten Platz.
@@ -253,10 +314,31 @@ class CrossBannerView @JvmOverloads constructor(
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
             setTypeface(typeface, Typeface.BOLD)
             maxLines = 1
-            setPadding(dp(9), dp(4), dp(9), dp(4))
+            setPadding(dp(9), dp(5), dp(9), dp(5))
             background = round(btnBg, 7)
+            layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply { marginEnd = dp(8) }
         })
-        addView(card, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT))
+        // Oben 7 dp Platz, damit der Reiter nicht abgeschnitten wird.
+        addView(card, LayoutParams(LayoutParams.MATCH_PARENT, dp(50)).apply { topMargin = dp(7) })
+        addView(brandTab(), LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT, Gravity.TOP or Gravity.END).apply { marginEnd = dp(12) })
+    }
+
+    /** Reiter „Appbelix Cross“ mit grünem Helm am oberen Rand (Markenname, wird nicht übersetzt). */
+    private fun brandTab(): TextView = TextView(context).apply {
+        text = "Appbelix Cross"
+        setTextColor(Color.parseColor("#39FF14"))
+        setTextSize(TypedValue.COMPLEX_UNIT_SP, 9f)
+        setTypeface(typeface, Typeface.BOLD)
+        maxLines = 1
+        includeFontPadding = false
+        gravity = Gravity.CENTER_VERTICAL
+        setPadding(dp(3), dp(1), dp(7), dp(1))
+        background = round(Color.parseColor("#06140A"), 8, Color.parseColor("#39FF14"))
+        HELM?.let {
+            val icon = BitmapDrawable(resources, it).apply { setBounds(0, 0, dp(11), dp(11)) }
+            setCompoundDrawablesRelative(icon, null, null, null)
+            compoundDrawablePadding = dp(3)
+        }
     }
 
     private fun open(ad: Ad) {
@@ -272,6 +354,32 @@ class CrossBannerView @JvmOverloads constructor(
     }
 
     companion object {
+        // Grüner Helm (44 × 44 px) direkt im Code, damit das SDK eine einzige Datei ohne Ressourcen bleibt.
+        private val HELM: Bitmap? by lazy {
+            val bytes = Base64.decode(HELM_PNG, Base64.DEFAULT)
+            BitmapFactory.decodeByteArray(bytes, 0, bytes.size)
+        }
+        private const val HELM_PNG =
+            "iVBORw0KGgoAAAANSUhEUgAAACwAAAAsCAMAAAApWqozAAABIFBMVEXR/sW1/qSb/4Wa64l/+2WA5Wx40md2yGdg/EJI+yZX5Dw1" +
+            "5hVX1kBVx0I00Rozwxxqu1xMujlfrVNIqjk1tyAktA88piwophZNmEMxmCRFiD0riCEhmxEgkRMehxIbfhEldB8haxwWbBAVZREb" +
+            "XhkUXREWVRUPWgwQURAZSxsQSxEPSBEMRg4VQBkNPxAMPhAOOhMKOQ8JNQ4LNBELMhEJMQ8JLhAJLBAHLQ4MKBQIKhAHKRAHJRAE" +
+            "JgsGIhAGIRADIQwFHxADHg0FHBAFGxADHA8EGhABGQoFFxEDFhADFRADFBABFQsEEhACExACEhABEwsDERECERACEBECEBAAEQwC" +
+            "DxABDxACDhABDRAADQcBCg8ABg4AAg0AAA4AAAiLrrLbAAAEOklEQVR42q3VjW+iSBQAcEVAUBQQQeVDEFZFUaxFsauoS/H83JYt" +
+            "Sz2tX///f3Hj7iWLvfQul7sXkiGTX4Z5zMu82PZfROw/4vBm+BiHIILVCxi3m+VHOAj858011qvNvDkMV6ud1doFzz8nn4Iwiv3V" +
+            "zJ1OJ84EPDYp+47jS+J+7oHJqevNV8/hLxyuPWdo9yzLuu/etbDMF8v6QtCvzmg4GNhDZ+ot/QheTQa9bsc0jaZerSPwePxlDBff" +
+            "ejZYoNcfONP5cwQvHav7Q2qqmEkguVyxiFBKv9ez+v2+PZzMN79wMBvem4ZeVdUym4aRYrHIC0qGXwx7fbtv26OJd4PtjqFr8pVC" +
+            "Care6j6MbYZT2gvbtgfDd3g+MIFl01g8Fk/kZFmr6bUiTdPKowMsyHAdRlduVcskBsViV0xROYbhGK6Sp4vDKcCTKPZdS5dZPA5s" +
+            "DIJzID+eF4RKq0wyubHjTKbeJrKy1zc0EbvaOIyz9Yevr9/6dbUMcqCLi9Hk/TbMKgvFQUAYnpU0o2tqbJZls3gqqXx13FkUz4ed" +
+            "Og3BEARjeJota7rRVNl0Oo1jcQSx3ek7fFdHEBi+WlKUNb2pq4U0joOU4xD/1bnBy+GDABEYjKezZKGsVvVmVRXBujDIOY4uptH/" +
+            "HC5HYx7J4nQqy4plGeCapkppDIISiVgcG8699U1tPCopNlvKUBm6ALAGaoRMJRJJKhOHUpYf3QbAbr0gFsQaTyUphinJMk0ASPHt" +
+            "YookrV20kECJTjuKJEqvl3kD+CSZTSCU0N5dDlxeK/T3q5t6nrr3FVGUGqe34/GpmKRphF+ezsdLmymY0mC/CqLY9bpKWSzRfGO4" +
+            "uCgoR6ONy6IPvkJLnfLoBm/XrmcIUrVSItAk36ugHEO1rWISJYQy2xTe4Y07U/NStdM3eCSRayQ5JmNRiaTUqqZTmjB4jx9LKREc" +
+            "XOfhLkm1MxxD9yhqsmqyGCyX7MM6jGJvnIFZtQlOWUaTbQ7EZ6r4zdBYDBJL/Vv8POui8bTcNJuaiKBtjqa5z2jp8QculKzDJroN" +
+            "f9lC4ni5aRpVOYM2GgzTaBPKFeMQmbeO0UsGVNI9GsdE3TRrGkdUTufzpUFUABZxKPtXvGAgmKyZ3WZdIJTTy8upQtRcsyqloRTZ" +
+            "u8Xh+shjCVw1u6auEMJxuTwphOF2dDkLp3Dr/BTF26fzJzxHi3rHbH0iSoe5d+CJ7sQy1CyBpkbHWxzujo0Myqm6YdQynD9zX3n6" +
+            "wbFaAoUy1jEMbnF4OB8VghCqukHTs7m7YvLOqFVCkrXL+Xffj+Dd7toUDqcnIZsv63nS8eduvvBbjSOUt/M+CJ5v8B7w7fb78TyV" +
+            "C2JZcvb+RFJVUV2cD9+3YRDcbONPvQ0ArzXvvP3OuzOq7vnw8nfdKvQPh8386Xo7bI6HIPyH1haGu58vuzD8v5vmx/EHdNK7MMeJ" +
+            "/+sAAAAASUVORK5CYII="
         private val LABELS = mapOf(
             "de" to ("Anzeige" to "Installieren"),
             "nl" to ("Advertentie" to "Installeren"),
@@ -304,6 +412,7 @@ class CrossBannerView @JvmOverloads constructor(
         private const val MIN_VISIBLE_MS = 1000L // gültige Einblendung: mindestens 1 s sichtbar
         private const val ROTATE_TICKS = 60 // nächste Werbung nach 30 s
         private const val FLUSH_TICKS = 60 // Meldungen höchstens alle 30 s (und beim Verlassen)
+        private const val RETRY_TICKS = 60 // nach einem Ladefehler nach 30 s erneut versuchen
         private const val REFRESH_TICKS = 480 // Werbung alle 4 Minuten neu laden (Token gilt 10 Minuten)
         private val PKG = Regex("^[A-Za-z][A-Za-z0-9_]*(\\.[A-Za-z0-9_]+)+$")
         private val io = Executors.newSingleThreadExecutor { r -> Thread(r, "cross-io").apply { isDaemon = true } }
