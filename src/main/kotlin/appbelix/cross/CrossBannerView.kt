@@ -55,6 +55,8 @@ class CrossBannerView @JvmOverloads constructor(
     private val ui = Handler(Looper.getMainLooper())
     private val host: String = context.packageName
     private val lang: String = Locale.getDefault().language.ifEmpty { "de" }
+    // Beschriftung „Anzeige“ und Knopf in der Gerätesprache, sonst Englisch. Android meldet teils "iw" und "in".
+    private val labels: Pair<String, String> = LABELS[when (lang) { "iw" -> "he"; "in" -> "id"; else -> lang }] ?: ("Ad" to "Install")
     private var ads: List<Ad> = emptyList()
     private var idx = 0
     private val pending = LinkedHashMap<String, Pending>()
@@ -226,7 +228,7 @@ class CrossBannerView @JvmOverloads constructor(
             layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
         })
         top.addView(TextView(context).apply {
-            text = if (lang == "de") "Anzeige" else "Ad"
+            text = labels.first
             setTextColor(sub)
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 10f)
             setPadding(dp(5), dp(1), dp(5), dp(1))
@@ -246,7 +248,7 @@ class CrossBannerView @JvmOverloads constructor(
 
         // Der Knopf ist bewusst klein: Titel und Beschreibung bekommen den meisten Platz.
         card.addView(TextView(context).apply {
-            text = if (lang == "de") "Ansehen" else "View"
+            text = labels.second
             setTextColor(Color.WHITE)
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
             setTypeface(typeface, Typeface.BOLD)
@@ -270,6 +272,31 @@ class CrossBannerView @JvmOverloads constructor(
     }
 
     companion object {
+        private val LABELS = mapOf(
+            "de" to ("Anzeige" to "Installieren"),
+            "nl" to ("Advertentie" to "Installeren"),
+            "sv" to ("Annons" to "Installera"),
+            "fr" to ("Annonce" to "Installer"),
+            "es" to ("Anuncio" to "Instalar"),
+            "pt" to ("Anúncio" to "Instalar"),
+            "id" to ("Iklan" to "Instal"),
+            "ru" to ("Реклама" to "Установить"),
+            "uk" to ("Реклама" to "Установити"),
+            "ro" to ("Reclamă" to "Instalează"),
+            "hu" to ("Hirdetés" to "Telepítés"),
+            "cs" to ("Reklama" to "Instalovat"),
+            "el" to ("Διαφήμιση" to "Εγκατάσταση"),
+            "ja" to ("広告" to "インストール"),
+            "ar" to ("إعلان" to "تثبيت"),
+            "he" to ("מודעה" to "התקנה"),
+            "ur" to ("اشتہار" to "انسٹال کریں"),
+            "hi" to ("विज्ञापन" to "इंस्टॉल करें"),
+            "bn" to ("বিজ্ঞাপন" to "ইনস্টল করুন"),
+            "ml" to ("പരസ്യം" to "ഇൻസ്റ്റാൾ"),
+            "kn" to ("ಜಾಹೀರಾತು" to "ಇನ್‌ಸ್ಟಾಲ್"),
+            "my" to ("ကြော်ငြာ" to "ထည့်သွင်းရန်"),
+            "km" to ("ពាណិជ្ជកម្ម" to "ដំឡើង"),
+        )
         private const val BASE = "https://promotion-platform-app.web.app"
         private const val SDK = "android-1"
         private const val ICON_HOST = "https://firebasestorage.googleapis.com/"
