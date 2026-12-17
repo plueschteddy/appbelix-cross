@@ -191,6 +191,7 @@ class CrossBannerView @JvmOverloads constructor(
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
             setPadding(dp(10), dp(8), dp(10), dp(8))
+            clipToPadding = false
             background = round(bg, 12, bd)
             isClickable = true
             setOnClickListener { open(ad) }
@@ -198,9 +199,9 @@ class CrossBannerView @JvmOverloads constructor(
 
         val iconView = ImageView(context).apply {
             scaleType = ImageView.ScaleType.CENTER_CROP
-            background = round(pillBg, 10)
+            background = round(pillBg, 11)
             clipToOutline = true
-            layoutParams = LinearLayout.LayoutParams(dp(44), dp(44))
+            layoutParams = LinearLayout.LayoutParams(dp(60), dp(60)).apply { topMargin = -dp(8); bottomMargin = -dp(8); marginStart = -dp(8) } // ragt in den Rand, Banner wird nicht höher
         }
         card.addView(iconView)
         if (ad.icon.startsWith(ICON_HOST)) {
