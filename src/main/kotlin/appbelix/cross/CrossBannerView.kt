@@ -28,6 +28,7 @@ import android.os.Looper
 import android.text.TextUtils
 import android.util.AttributeSet
 import android.util.Base64
+import android.util.LruCache
 import android.util.TypedValue
 import android.view.Gravity
 import android.view.View
@@ -161,6 +162,7 @@ class CrossBannerView @JvmOverloads constructor(
                 }
                 ads = list
                 idx = 0
+                list.forEach { loadIcon(it.icon) } // alle Icons vorladen, damit der Wechsel sofort mit Bild erscheint
                 show()
             }
         }
@@ -228,12 +230,7 @@ class CrossBannerView @JvmOverloads constructor(
             layoutParams = LinearLayout.LayoutParams(dp(50), LinearLayout.LayoutParams.MATCH_PARENT)
         }
         card.addView(iconView)
-        if (ad.icon.startsWith(ICON_HOST)) {
-            io.execute {
-                val bmp: Bitmap? = try { URL(ad.icon).openStream().use { BitmapFactory.decodeStream(it) } } catch (e: Exception) { null }
-                if (bmp != null) ui.post { if (attached) iconView.setImageBitmap(bmp) }
-            }
-        }
+        loadIcon(ad.icon) { iconView.setImageBitmap(it) }
 
         val col = LinearLayout(context).apply {
             orientation = LinearLayout.VERTICAL
@@ -323,6 +320,29 @@ class CrossBannerView @JvmOverloads constructor(
         addView(brandTab(), LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT, Gravity.TOP or Gravity.END).apply { marginEnd = dp(12) })
     }
 
+    /** Icon aus dem Arbeitsspeicher, sonst einmal laden (nichts wird auf dem Gerät gespeichert). Aufruf nur im UI-Thread. */
+    private fun loadIcon(url: String, onReady: (Bitmap) -> Unit = {}) {
+        if (!url.startsWith(ICON_HOST)) return
+        icons.get(url)?.let { onReady(it); return }
+        waiting[url]?.let { it.add(onReady); return } // wird schon geladen
+        waiting[url] = mutableListOf(onReady)
+        iconIo.execute {
+            val bmp: Bitmap? = try {
+                val c = URL(url).openConnection()
+                c.connectTimeout = 8000
+                c.readTimeout = 8000
+                c.getInputStream().use { BitmapFactory.decodeStream(it) }
+            } catch (e: Exception) { null }
+            ui.post {
+                val callbacks = waiting.remove(url)
+                if (bmp != null) {
+                    icons.put(url, bmp)
+                    callbacks?.forEach { it(bmp) }
+                }
+            }
+        }
+    }
+
     /** Reiter „Appbelix Cross“ mit grünem Helm am oberen Rand (Markenname, wird nicht übersetzt). */
     private fun brandTab(): TextView = TextView(context).apply {
         text = "Appbelix Cross"
@@ -332,7 +352,7 @@ class CrossBannerView @JvmOverloads constructor(
         maxLines = 1
         includeFontPadding = false
         gravity = Gravity.CENTER_VERTICAL
-        setPadding(dp(3), dp(1), dp(7), dp(1))
+        setPadding(dp(7), dp(1), dp(7), dp(1)) // links so viel wie der Eckradius, sonst verdeckt der Helm den grünen Rand
         background = round(Color.parseColor("#06140A"), 8, Color.parseColor("#39FF14"))
         HELM?.let {
             val icon = BitmapDrawable(resources, it).apply { setBounds(0, 0, dp(11), dp(11)) }
@@ -416,6 +436,11 @@ class CrossBannerView @JvmOverloads constructor(
         private const val REFRESH_TICKS = 480 // Werbung alle 4 Minuten neu laden (Token gilt 10 Minuten)
         private val PKG = Regex("^[A-Za-z][A-Za-z0-9_]*(\\.[A-Za-z0-9_]+)+$")
         private val io = Executors.newSingleThreadExecutor { r -> Thread(r, "cross-io").apply { isDaemon = true } }
+
+        // Eigene Threads für Bilder: Sie warten nicht hinter Laden und Melden.
+        private val iconIo = Executors.newFixedThreadPool(3) { r -> Thread(r, "cross-icon").apply { isDaemon = true } }
+        private val icons = LruCache<String, Bitmap>(20) // höchstens 20 Icons
+        private val waiting = HashMap<String, MutableList<(Bitmap) -> Unit>>() // nur im UI-Thread benutzt
 
         private fun enc(s: String) = URLEncoder.encode(s, "UTF-8")
 
