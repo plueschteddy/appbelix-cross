@@ -17,7 +17,11 @@ import android.content.Intent
 import android.content.res.Configuration
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
+import android.graphics.Canvas
 import android.graphics.Color
+import android.graphics.Paint
+import android.graphics.PorterDuff
+import android.graphics.PorterDuffXfermode
 import android.graphics.Rect
 import android.graphics.Typeface
 import android.graphics.drawable.BitmapDrawable
@@ -213,7 +217,8 @@ class CrossBannerView @JvmOverloads constructor(
 
         // Seit 1.0.5: Standardgröße 320 x 50 dp (Höhe fest 50 dp, Breite nach Platz). Das Icon füllt die ganze Höhe randlos,
         // die Ecken des Banners schneiden es zu (clipToOutline). Drei Zeilen: Name, Beschreibung (2 Zeilen). „Anzeige“ steht
-        // rechts in der mittleren Zeile, links neben dem Knopf.
+        // rechts in der mittleren Zeile, links neben dem Knopf. Seit 0.5.282 ist die ganze View genau 50 dp hoch: Der Reiter
+        // „Appbelix Cross“ sitzt innen in der oberen rechten Ecke und ragt nicht mehr über den Rand.
         val card = LinearLayout(context).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
@@ -235,7 +240,7 @@ class CrossBannerView @JvmOverloads constructor(
         val col = LinearLayout(context).apply {
             orientation = LinearLayout.VERTICAL
             gravity = Gravity.CENTER_VERTICAL
-            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply { marginStart = dp(8); marginEnd = dp(8) }
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply { marginStart = dp(8); marginEnd = dp(5) }
         }
         col.addView(TextView(context).apply {
             text = ad.name
@@ -313,11 +318,10 @@ class CrossBannerView @JvmOverloads constructor(
             maxLines = 1
             setPadding(dp(9), dp(5), dp(9), dp(5))
             background = round(btnBg, 7)
-            layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply { marginEnd = dp(8) }
+            layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply { marginEnd = dp(5); topMargin = dp(14) } // 14 dp oben: gleich viel Weiß über (unter dem Reiter) und unter dem Knopf
         })
-        // Oben 7 dp Platz, damit der Reiter nicht abgeschnitten wird.
-        addView(card, LayoutParams(LayoutParams.MATCH_PARENT, dp(50)).apply { topMargin = dp(7) })
-        addView(brandTab(), LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT, Gravity.TOP or Gravity.END).apply { marginEnd = dp(12) })
+        addView(card, LayoutParams(LayoutParams.MATCH_PARENT, dp(50)))
+        addView(brandTabHit(), LayoutParams(LayoutParams.WRAP_CONTENT, dp(14), Gravity.TOP or Gravity.END))
     }
 
     /** Icon aus dem Arbeitsspeicher, sonst einmal laden (nichts wird auf dem Gerät gespeichert). Aufruf nur im UI-Thread. */
@@ -343,7 +347,30 @@ class CrossBannerView @JvmOverloads constructor(
         }
     }
 
-    /** Reiter „Appbelix Cross“ mit grünem Helm am oberen Rand (Markenname, wird nicht übersetzt). */
+    /**
+     * Seit 1.0.6: Tippfläche um den Reiter. Unsichtbar (kein Rand, keine Farbe), 16 dp breiter als der Reiter nach links, gleiche Höhe (14 dp).
+     * Sie endet am oberen Rand des Knopfs (der beginnt bei 14 dp) und ragt nie in ihn hinein. Ein Tipp öffnet die Cross-Webseite und zählt
+     * weder als Klick noch kostet er Credits (kein addEvent). Der übrige Banner öffnet weiter die beworbene App.
+     */
+    private fun brandTabHit(): FrameLayout = FrameLayout(context).apply {
+        setPadding(dp(16), 0, 0, 0)
+        isClickable = true
+        contentDescription = "Appbelix Cross"
+        setOnClickListener { openSite() }
+        addView(brandTab(), FrameLayout.LayoutParams(FrameLayout.LayoutParams.WRAP_CONTENT, dp(14)))
+    }
+
+    private fun openSite() {
+        try {
+            context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse("$BASE/cross")).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+        } catch (e: Exception) { /* kein Browser: nichts tun */ }
+    }
+
+    /**
+     * Reiter „Appbelix Cross“ mit grünem Helm in der oberen rechten Ecke des Banners (Markenname, wird nicht übersetzt).
+     * 14 dp hoch, bündig oben und rechts; die obere rechte Ecke folgt der Rundung des Banners (12 dp), die untere linke ist 8 dp rund.
+     * Der Helm hat einen runden Hintergrund (HELM_ROUND), damit seine Ecken den grünen Rahmen nicht schneiden.
+     */
     private fun brandTab(): TextView = TextView(context).apply {
         text = "Appbelix Cross"
         setTextColor(Color.parseColor("#39FF14"))
@@ -352,9 +379,16 @@ class CrossBannerView @JvmOverloads constructor(
         maxLines = 1
         includeFontPadding = false
         gravity = Gravity.CENTER_VERTICAL
-        setPadding(dp(7), dp(1), dp(7), dp(1)) // links so viel wie der Eckradius, sonst verdeckt der Helm den grünen Rand
-        background = round(Color.parseColor("#06140A"), 8, Color.parseColor("#39FF14"))
-        HELM?.let {
+        setPadding(dp(3), 0, dp(5), 0)
+        val r12 = dp(12).toFloat()
+        val r8 = dp(8).toFloat()
+        background = GradientDrawable().apply {
+            setColor(Color.parseColor("#06140A"))
+            // Reihenfolge: oben links, oben rechts, unten rechts, unten links (je x und y)
+            cornerRadii = floatArrayOf(0f, 0f, r12, r12, 0f, 0f, r8, r8)
+            setStroke(dp(1), Color.parseColor("#39FF14"))
+        }
+        HELM_ROUND?.let {
             val icon = BitmapDrawable(resources, it).apply { setBounds(0, 0, dp(11), dp(11)) }
             setCompoundDrawablesRelative(icon, null, null, null)
             compoundDrawablePadding = dp(3)
@@ -378,6 +412,17 @@ class CrossBannerView @JvmOverloads constructor(
         private val HELM: Bitmap? by lazy {
             val bytes = Base64.decode(HELM_PNG, Base64.DEFAULT)
             BitmapFactory.decodeByteArray(bytes, 0, bytes.size)
+        }
+        // Seit 0.5.282: Helm mit rundem statt eckigem Hintergrund (Kreis aus dem 44 × 44 px Bild).
+        private val HELM_ROUND: Bitmap? by lazy {
+            val src = HELM ?: return@lazy null
+            val out = Bitmap.createBitmap(src.width, src.height, Bitmap.Config.ARGB_8888)
+            val canvas = Canvas(out)
+            val paint = Paint(Paint.ANTI_ALIAS_FLAG)
+            canvas.drawCircle(src.width / 2f, src.height / 2f, minOf(src.width, src.height) / 2f, paint)
+            paint.xfermode = PorterDuffXfermode(PorterDuff.Mode.SRC_IN)
+            canvas.drawBitmap(src, 0f, 0f, paint)
+            out
         }
         private const val HELM_PNG =
             "iVBORw0KGgoAAAANSUhEUgAAACwAAAAsCAMAAAApWqozAAABIFBMVEXR/sW1/qSb/4Wa64l/+2WA5Wx40md2yGdg/EJI+yZX5Dw1" +
