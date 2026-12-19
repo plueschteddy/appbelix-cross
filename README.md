@@ -1,6 +1,6 @@
 # Appbelix Cross SDK
 
-Banner exchange for Android apps (native Views, Jetpack Compose, Flutter, React Native, Unity). Version 1.0.10, minSdk 26.
+Banner exchange for Android apps (native Views, Jetpack Compose, Flutter, React Native, Unity). Version 1.0.13, minSdk 26.
 Dashboard, account and overview of Appbelix Cross (banner exchange for Android apps): https://promotion-platform-app.web.app/cross
 
 The Android SDK is **one Kotlin file without dependencies**: [`src/main/kotlin/appbelix/cross/CrossBannerView.kt`](src/main/kotlin/appbelix/cross/CrossBannerView.kt).
@@ -13,7 +13,7 @@ The banner stays invisible until an ad is available.
 // settings.gradle.kts, dependencyResolutionManagement > repositories
 maven { url = uri("https://jitpack.io") }
 // app/build.gradle.kts, dependencies
-implementation("com.github.plueschteddy:appbelix-cross:1.0.10")
+implementation("com.github.plueschteddy:appbelix-cross:1.0.13")
 ```
 
 XML layout:
@@ -53,7 +53,7 @@ After building, open the app once with internet access. The dashboard then shows
 
 ```yaml
 appbelix_cross:
-  git: { url: https://github.com/plueschteddy/appbelix-cross.git, ref: "1.0.10", path: flutter }
+  git: { url: https://github.com/plueschteddy/appbelix-cross.git, ref: "1.0.13", path: flutter }
 ```
 
 ```dart
@@ -65,7 +65,7 @@ const CrossBanner()
 ## React Native
 
 ```
-npm install github:plueschteddy/appbelix-cross#1.0.10
+npm install github:plueschteddy/appbelix-cross#1.0.13
 ```
 
 ```js
@@ -76,12 +76,12 @@ import CrossBanner from 'appbelix-cross';
 ## Unity (Package Manager, Add package from git URL)
 
 ```
-https://github.com/plueschteddy/appbelix-cross.git?path=/unity#1.0.10
+https://github.com/plueschteddy/appbelix-cross.git?path=/unity#1.0.13
 ```
 
 Also enable the custom Gradle templates (Player Settings, Minimum API Level 26): in `settingsTemplate.gradle` add
 `maven { url = uri("https://jitpack.io") }`, in `mainTemplate.gradle` add
-`implementation("com.github.plueschteddy:appbelix-cross:1.0.10")`. Then attach `CrossBanner` to a GameObject.
+`implementation("com.github.plueschteddy:appbelix-cross:1.0.13")`. Then attach `CrossBanner` to a GameObject.
 
 ## For AI assistants
 
