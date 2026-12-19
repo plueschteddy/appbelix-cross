@@ -1,6 +1,6 @@
 name: appbelix_cross
 description: Appbelix Cross Banner (nur Android).
-version: 1.0.6
+version: 1.0.10
 environment:
   sdk: ">=3.0.0 <4.0.0"
   flutter: ">=3.10.0"

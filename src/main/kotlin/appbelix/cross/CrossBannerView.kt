@@ -12,6 +12,7 @@ package appbelix.cross
  * Klick öffnet nur die offizielle Play-Seite (URL wird hier aus der Paketkennung gebaut).
  */
 
+import android.app.Dialog
 import android.content.Context
 import android.content.Intent
 import android.content.res.Configuration
@@ -486,6 +487,350 @@ class CrossBannerView @JvmOverloads constructor(
         private val iconIo = Executors.newFixedThreadPool(3) { r -> Thread(r, "cross-icon").apply { isDaemon = true } }
         private val icons = LruCache<String, Bitmap>(20) // höchstens 20 Icons
         private val waiting = HashMap<String, MutableList<(Bitmap) -> Unit>>() // nur im UI-Thread benutzt
+
+        private fun enc(s: String) = URLEncoder.encode(s, "UTF-8")
+
+        private fun httpGet(u: String): String {
+            val c = URL(u).openConnection() as HttpURLConnection
+            try {
+                c.connectTimeout = 8000
+                c.readTimeout = 8000
+                return c.inputStream.bufferedReader().use { it.readText() }
+            } finally { c.disconnect() }
+        }
+
+        private fun httpPost(u: String, body: String) {
+            val c = URL(u).openConnection() as HttpURLConnection
+            try {
+                c.requestMethod = "POST"
+                c.connectTimeout = 8000
+                c.readTimeout = 8000
+                c.doOutput = true
+                c.setRequestProperty("Content-Type", "application/json")
+                c.outputStream.use { it.write(body.toByteArray(Charsets.UTF_8)) }
+                c.inputStream.close()
+            } finally { c.disconnect() }
+        }
+    }
+}
+
+/*
+ * Seit 1.0.8: Karten-Beschriftungen in 24 Sprachen. Seit 1.0.7: Icon-Karte (zweites Format neben dem Banner). Gleiche Datei, keine Abhängigkeiten, nur Android-Standardklassen.
+ *
+ * Einbau (Views, XML):   <appbelix.cross.CrossIconView android:id="@+id/crossIcon" android:layout_width="wrap_content" android:layout_height="wrap_content" />
+ *                        findViewById<appbelix.cross.CrossIconView>(R.id.crossIcon).slot = "menu"
+ * Einbau (Compose):      AndroidView({ CrossIconView(it).apply { slot = "menu" } })
+ *
+ * Ein kleines Symbol mit der Beschriftung „Empfehlung“ (am Symbol steht kein Text zur App). Erst nach dem Antippen öffnet sich eine
+ * Karte („Anzeige“) mit Name, Kurztext und einem Knopf zur offiziellen Play-Seite. Nie von selbst. Nur im Menü, in Einstellungen oder auf
+ * Ruhebildschirmen einbauen, nicht während laufender Spielrunden und nicht direkt neben Steuerelementen.
+ * Datenschutz: nichts wird auf dem Gerät gespeichert (nur Arbeitsspeicher), keine Werbe-ID, keine Gerätekennung.
+ * Das Icon bleibt unsichtbar, bis Werbung und Symbol da sind. Der Banner (CrossBannerView) ist davon unberührt.
+ */
+class CrossIconView @JvmOverloads constructor(
+    context: Context,
+    attrs: AttributeSet? = null,
+) : FrameLayout(context, attrs) {
+
+    /** Platz im Layout, nur zur Auswertung (z. B. "menu", "settings"). */
+    var slot: String = "menu"
+
+    private class Ad(val id: String, val name: String, val text: String, val icon: String, val token: String)
+    private class Pending(val ad: String, var token: String, val type: String, var n: Int)
+
+    private val ui = Handler(Looper.getMainLooper())
+    private val host: String = context.packageName
+    private val lang: String = Locale.getDefault().language.ifEmpty { "de" }
+    // Beschriftungen in der Gerätesprache (24 Sprachen, siehe ICON_LABELS), sonst Englisch. Android meldet teils "iw" und "in".
+    private val txt: List<String> = ICON_LABELS[when (lang) { "iw" -> "he"; "in" -> "id"; else -> lang }] ?: ICON_LABELS.getValue("en")
+    private var ad: Ad? = null
+    private var bitmap: Bitmap? = null
+    private var minDp = 40
+    private var cooldownMs = 30000L
+    private val pending = LinkedHashMap<String, Pending>()
+    private var counted = false
+    private var visibleSince = 0L
+    private var attached = false
+    private var ticks = 0
+    private var retryAt = 0
+    private var lastOpenAt = 0L // nur Arbeitsspeicher: höchstens eine zählende Kartenöffnung je Cooldown
+    private var dialog: Dialog? = null
+    private val iconView = ImageView(context)
+
+    private val tick = object : Runnable {
+        override fun run() {
+            if (!attached) return
+            ticks++
+            if (retryAt != 0 && ticks >= retryAt) { retryAt = 0; load() }
+            else if (ticks % REFRESH_TICKS == 0) load()
+            measureView()
+            if (ticks % FLUSH_TICKS == 0) flush()
+            ui.postDelayed(this, TICK_MS)
+        }
+    }
+
+    init {
+        visibility = View.GONE
+        val box = LinearLayout(context).apply { orientation = LinearLayout.VERTICAL; gravity = Gravity.CENTER_HORIZONTAL }
+        val label = TextView(context).apply { text = txt[0]; setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f); gravity = Gravity.CENTER; setTextColor(Color.GRAY) }
+        iconView.scaleType = ImageView.ScaleType.CENTER_CROP
+        iconView.background = round(Color.LTGRAY, 12)
+        iconView.clipToOutline = true
+        box.addView(label)
+        box.addView(iconView, LinearLayout.LayoutParams(dp(ICON_DP), dp(ICON_DP)))
+        addView(box, LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT))
+        isClickable = true
+        setOnClickListener { openCard() }
+    }
+
+    // ---------- Ablauf ----------
+    override fun onAttachedToWindow() {
+        super.onAttachedToWindow()
+        attached = true
+        ticks = 0
+        retryAt = 0
+        load()
+        ui.postDelayed(tick, TICK_MS)
+    }
+
+    override fun onDetachedFromWindow() {
+        attached = false
+        ui.removeCallbacks(tick)
+        try { dialog?.dismiss() } catch (e: Exception) { /* schon geschlossen */ }
+        dialog = null
+        flush()
+        super.onDetachedFromWindow()
+    }
+
+    override fun onWindowVisibilityChanged(visibility: Int) {
+        super.onWindowVisibilityChanged(visibility)
+        if (visibility != View.VISIBLE) flush()
+    }
+
+    // Gültige Einblendung: Icon mindestens 1 s sichtbar, zu mindestens der Hälfte nicht verdeckt, mindestens iconMinDp groß.
+    private fun isVisibleEnough(): Boolean {
+        if (!isShown || !hasWindowFocus() || width == 0 || height == 0) return false
+        if (iconView.width < dp(minDp) || iconView.height < dp(minDp)) return false
+        val r = Rect()
+        if (!iconView.getGlobalVisibleRect(r)) return false
+        return r.width().toLong() * r.height() >= iconView.width.toLong() * iconView.height / 2
+    }
+
+    private fun measureView() {
+        val a = ad ?: return
+        if (isVisibleEnough()) {
+            val now = System.currentTimeMillis()
+            if (visibleSince == 0L) visibleSince = now
+            else if (!counted && now - visibleSince >= MIN_VISIBLE_MS) { counted = true; addEvent(a, "icon_view") }
+        } else visibleSince = 0L
+    }
+
+    // ---------- Netz (immer im Hintergrund) ----------
+    private fun load() {
+        val url = BASE + "/cross/v1/ads?host=" + enc(host) + "&lang=" + enc(lang) + "&slot=" + enc(slot) + "&sdk=" + SDK + "&format=icon"
+        io.execute {
+            // null = Laden fehlgeschlagen; Liste leer = keine Werbung (Icon bleibt unsichtbar). Alter Server ohne Icon-Format liefert nie Icon-Werbung.
+            var minFromServer = 40
+            var coolFromServer = 30000L
+            val list: List<Ad>? = try {
+                val j = JSONObject(httpGet(url))
+                if (!j.optBoolean("ok")) null
+                else {
+                    if (j.optString("format") == "icon") {
+                        minFromServer = j.optInt("iconMinDp", 40).coerceIn(24, ICON_DP)
+                        coolFromServer = j.optInt("cooldownSec", 30).coerceAtLeast(0) * 1000L
+                        val arr: JSONArray = j.optJSONArray("ads") ?: JSONArray()
+                        (0 until arr.length()).mapNotNull { i ->
+                            val o = arr.optJSONObject(i) ?: return@mapNotNull null
+                            val id = o.optString("id")
+                            val token = o.optString("token")
+                            if (!PKG.matches(id) || token.isEmpty()) null
+                            else Ad(id, o.optString("name"), o.optString("text"), o.optString("icon"), token)
+                        }
+                    } else emptyList()
+                }
+            } catch (e: Exception) { null }
+            ui.post {
+                if (!attached) return@post
+                if (list == null) { retryAt = ticks + RETRY_TICKS; return@post }
+                minDp = minFromServer
+                cooldownMs = coolFromServer
+                val first = list.firstOrNull()
+                if (first == null) { ad = null; visibility = View.GONE; return@post }
+                if (ad?.id != first.id) { counted = false; visibleSince = 0L }
+                else counted = false // neuer Abruf = neues Token, neue Einblendung zählt
+                ad = first
+                loadIcon(first.icon) { bmp ->
+                    if (ad?.id != first.id) return@loadIcon
+                    bitmap = bmp
+                    iconView.setImageBitmap(bmp)
+                    iconView.contentDescription = txt[1] + ": " + first.name
+                    visibility = View.VISIBLE
+                }
+            }
+        }
+    }
+
+    private fun flush() {
+        if (pending.isEmpty()) return
+        val events = JSONArray()
+        pending.values.forEach {
+            events.put(JSONObject().put("ad", it.ad).put("token", it.token).put("type", it.type).put("n", it.n))
+        }
+        pending.clear()
+        val body = JSONObject().put("host", host).put("sdk", SDK).put("slot", slot).put("events", events).toString()
+        io.execute {
+            try { httpPost("$BASE/cross/v1/events", body) } catch (e: Exception) { /* Meldung geht verloren, kein Absturz */ }
+        }
+    }
+
+    private fun addEvent(a: Ad, type: String) {
+        val k = a.id + "|" + type
+        val p = pending[k] ?: Pending(a.id, a.token, type, 0).also { pending[k] = it }
+        p.token = a.token
+        p.n += 1
+    }
+
+    // ---------- Karte (nur nach Antippen) ----------
+    private fun dp(v: Int): Int = TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_DIP, v.toFloat(), resources.displayMetrics).toInt()
+    private fun round(color: Int, radiusDp: Int): GradientDrawable = GradientDrawable().apply { setColor(color); cornerRadius = dp(radiusDp).toFloat() }
+
+    private fun openCard() {
+        val a = ad ?: return
+        if (dialog?.isShowing == true) return
+        val now = System.currentTimeMillis()
+        // Wiederholungsbremse (Arbeitsspeicher): die Karte öffnet sich immer, gezählt wird höchstens eine Öffnung je Cooldown.
+        if (lastOpenAt == 0L || now - lastOpenAt >= cooldownMs) { lastOpenAt = now; addEvent(a, "card_open") }
+        val night = (resources.configuration.uiMode and Configuration.UI_MODE_NIGHT_MASK) == Configuration.UI_MODE_NIGHT_YES
+        val bg = if (night) 0xFF2A2D33.toInt() else Color.WHITE
+        val fg = if (night) 0xFFECEEF1.toInt() else 0xFF1C1E21.toInt()
+        val sub = if (night) 0xFFB0B5BD.toInt() else 0xFF5A5F66.toInt()
+        try {
+            val d = Dialog(context)
+            d.requestWindowFeature(android.view.Window.FEATURE_NO_TITLE)
+            val col = LinearLayout(context).apply {
+                orientation = LinearLayout.VERTICAL
+                gravity = Gravity.CENTER_HORIZONTAL
+                setPadding(dp(20), dp(8), dp(20), dp(16))
+                background = GradientDrawable().apply { setColor(bg); cornerRadii = floatArrayOf(dp(20).toFloat(), dp(20).toFloat(), dp(20).toFloat(), dp(20).toFloat(), 0f, 0f, 0f, 0f) }
+            }
+            val top = LinearLayout(context).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL }
+            top.addView(TextView(context).apply { text = txt[1]; setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f); setTextColor(sub) }, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
+            top.addView(TextView(context).apply {
+                text = "✕"; setTextSize(TypedValue.COMPLEX_UNIT_SP, 20f); setTextColor(fg); gravity = Gravity.CENTER
+                minimumWidth = dp(48); minimumHeight = dp(48)
+                contentDescription = txt[4]
+                setOnClickListener { d.dismiss() }
+            })
+            col.addView(top, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT))
+            col.addView(ImageView(context).apply {
+                scaleType = ImageView.ScaleType.CENTER_CROP
+                background = round(Color.LTGRAY, 14)
+                clipToOutline = true
+                bitmap?.let { setImageBitmap(it) }
+                contentDescription = txt[1] + ": " + a.name
+            }, LinearLayout.LayoutParams(dp(56), dp(56)))
+            col.addView(TextView(context).apply { text = a.name; setTextSize(TypedValue.COMPLEX_UNIT_SP, 18f); setTypeface(typeface, Typeface.BOLD); setTextColor(fg); gravity = Gravity.CENTER; setPadding(0, dp(10), 0, dp(4)) })
+            col.addView(TextView(context).apply { text = a.text; setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f); setTextColor(sub); gravity = Gravity.CENTER; maxLines = 2; ellipsize = TextUtils.TruncateAt.END })
+            col.addView(TextView(context).apply {
+                text = txt[2]; setTextSize(TypedValue.COMPLEX_UNIT_SP, 15f); setTextColor(Color.WHITE); setTypeface(typeface, Typeface.BOLD); gravity = Gravity.CENTER
+                background = round(0xFF2F9E5B.toInt(), 24)
+                minimumHeight = dp(48)
+                setPadding(dp(24), dp(12), dp(24), dp(12))
+                isClickable = true
+                setOnClickListener { openStore(a); d.dismiss() }
+            }, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply { topMargin = dp(14) })
+            col.addView(TextView(context).apply {
+                text = txt[3]; setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f); setTextColor(sub); gravity = Gravity.CENTER
+                minimumHeight = dp(40); setPadding(0, dp(10), 0, 0)
+                isClickable = true
+                setOnClickListener { openSite() }
+            })
+            d.setContentView(col)
+            d.window?.apply {
+                setBackgroundDrawable(GradientDrawable().apply { setColor(Color.TRANSPARENT) })
+                setLayout(android.view.ViewGroup.LayoutParams.MATCH_PARENT, android.view.ViewGroup.LayoutParams.WRAP_CONTENT)
+                setGravity(Gravity.BOTTOM)
+            }
+            d.setOnDismissListener { dialog = null; flush() }
+            dialog = d
+            d.show()
+        } catch (e: Exception) { dialog = null /* kein Fenster (z. B. kein Activity-Kontext): nichts tun */ }
+    }
+
+    // Öffnet nur die offizielle Play-Seite (URL aus der Paketkennung gebaut und geprüft).
+    private fun openStore(a: Ad) {
+        if (!PKG.matches(a.id)) return
+        addEvent(a, "store_click")
+        flush()
+        try {
+            context.startActivity(
+                Intent(Intent.ACTION_VIEW, Uri.parse("https://play.google.com/store/apps/details?id=" + enc(a.id)))
+                    .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            )
+        } catch (e: Exception) { /* kein Browser oder Play Store: nichts tun */ }
+    }
+
+    private fun openSite() {
+        try {
+            context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse("$BASE/cross")).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+        } catch (e: Exception) { /* kein Browser: nichts tun */ }
+    }
+
+    private fun loadIcon(url: String, onReady: (Bitmap) -> Unit) {
+        if (!url.startsWith(ICON_HOST)) return
+        iconIo.execute {
+            val bmp: Bitmap? = try {
+                val c = URL(url).openConnection()
+                c.connectTimeout = 8000
+                c.readTimeout = 8000
+                c.getInputStream().use { BitmapFactory.decodeStream(it) }
+            } catch (e: Exception) { null }
+            if (bmp != null) ui.post { if (attached) onReady(bmp) }
+        }
+    }
+
+    companion object {
+        private const val BASE = "https://promotion-platform-app.web.app"
+        private const val SDK = "android-1"
+        private const val ICON_HOST = "https://firebasestorage.googleapis.com/"
+        // Beschriftungen der Icon-Karte je Sprache: Empfehlung, Anzeige, Knopf, Über Appbelix Cross, Schließen.
+        // „Anzeige“ ist je Sprache dasselbe Wort wie in LABELS (Banner). Rückfall Englisch.
+        private val ICON_LABELS = mapOf(
+            "de" to listOf("Empfehlung", "Anzeige", "Im Play Store ansehen", "Über Appbelix Cross", "Schließen"),
+            "en" to listOf("Recommended", "Ad", "View on Google Play", "About Appbelix Cross", "Close"),
+            "nl" to listOf("Aanbevolen", "Advertentie", "Bekijken op Google Play", "Over Appbelix Cross", "Sluiten"),
+            "sv" to listOf("Rekommenderas", "Annons", "Visa på Google Play", "Om Appbelix Cross", "Stäng"),
+            "fr" to listOf("Recommandé", "Annonce", "Voir sur Google Play", "À propos d’Appbelix Cross", "Fermer"),
+            "es" to listOf("Recomendado", "Anuncio", "Ver en Google Play", "Acerca de Appbelix Cross", "Cerrar"),
+            "pt" to listOf("Recomendado", "Anúncio", "Ver no Google Play", "Sobre o Appbelix Cross", "Fechar"),
+            "id" to listOf("Direkomendasikan", "Iklan", "Lihat di Google Play", "Tentang Appbelix Cross", "Tutup"),
+            "ru" to listOf("Рекомендация", "Реклама", "Смотреть в Google Play", "О Appbelix Cross", "Закрыть"),
+            "ja" to listOf("おすすめ", "広告", "Google Play で見る", "Appbelix Cross について", "閉じる"),
+            "kn" to listOf("ಶಿಫಾರಸು", "ಜಾಹೀರಾತು", "Google Play ನಲ್ಲಿ ನೋಡಿ", "Appbelix Cross ಬಗ್ಗೆ", "ಮುಚ್ಚಿ"),
+            "ar" to listOf("توصية", "إعلان", "عرض على Google Play", "حول Appbelix Cross", "إغلاق"),
+            "hi" to listOf("सुझाव", "विज्ञापन", "Google Play पर देखें", "Appbelix Cross के बारे में", "बंद करें"),
+            "bn" to listOf("সুপারিশ", "বিজ্ঞাপন", "Google Play-তে দেখুন", "Appbelix Cross সম্পর্কে", "বন্ধ করুন"),
+            "ur" to listOf("تجویز", "اشتہار", "Google Play پر دیکھیں", "Appbelix Cross کے بارے میں", "بند کریں"),
+            "ro" to listOf("Recomandat", "Reclamă", "Vezi în Google Play", "Despre Appbelix Cross", "Închide"),
+            "hu" to listOf("Ajánlott", "Hirdetés", "Megtekintés a Google Playen", "Az Appbelix Crossról", "Bezárás"),
+            "uk" to listOf("Рекомендація", "Реклама", "Переглянути в Google Play", "Про Appbelix Cross", "Закрити"),
+            "cs" to listOf("Doporučení", "Reklama", "Zobrazit v Google Play", "O Appbelix Cross", "Zavřít"),
+            "el" to listOf("Σύσταση", "Διαφήμιση", "Προβολή στο Google Play", "Σχετικά με το Appbelix Cross", "Κλείσιμο"),
+            "he" to listOf("המלצה", "מודעה", "צפייה ב-Google Play", "על Appbelix Cross", "סגירה"),
+            "ml" to listOf("ശുപാർശ", "പരസ്യം", "Google Play-യിൽ കാണുക", "Appbelix Cross-നെക്കുറിച്ച്", "അടയ്ക്കുക"),
+            "my" to listOf("အကြံပြုချက်", "ကြော်ငြာ", "Google Play တွင် ကြည့်ရန်", "Appbelix Cross အကြောင်း", "ပိတ်ရန်"),
+            "km" to listOf("ការណែនាំ", "ពាណិជ្ជកម្ម", "មើលនៅលើ Google Play", "អំពី Appbelix Cross", "បិទ"),
+        )
+        private const val ICON_DP = 48
+        private const val TICK_MS = 500L
+        private const val MIN_VISIBLE_MS = 1000L
+        private const val FLUSH_TICKS = 60 // Meldungen höchstens alle 30 s (und beim Verlassen)
+        private const val RETRY_TICKS = 60
+        private const val REFRESH_TICKS = 480 // alle 4 Minuten neu laden (Token gilt 10 Minuten)
+        private val PKG = Regex("^[A-Za-z][A-Za-z0-9_]*(\\.[A-Za-z0-9_]+)+$")
+        private val io = Executors.newSingleThreadExecutor { r -> Thread(r, "cross-icon-io").apply { isDaemon = true } }
+        private val iconIo = Executors.newFixedThreadPool(2) { r -> Thread(r, "cross-icon-img").apply { isDaemon = true } }
 
         private fun enc(s: String) = URLEncoder.encode(s, "UTF-8")
 
